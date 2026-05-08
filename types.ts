@@ -106,3 +106,26 @@ export interface InstallationDocument {
 
 // Union type for holding any kind of processed document in state
 export type AnyProcessedDocument = WorkOrderDocument | SupplyRequestDocument | UninstallationDocument | InstallationDocument;
+
+// --- Unified type for single classify+extract API call ---
+export interface UnifiedExtractedData {
+  type: 'workOrder' | 'supplyRequest' | 'uninstallation' | 'installation' | 'unknown';
+  // Shared
+  serie: string;
+  // workOrder + supplyRequest
+  orden: string;
+  fechaRegistro: string;
+  // workOrder only
+  categoria: string;
+  descripcion: string;
+  fechaCierre: string;
+  // supplyRequest only
+  contadorBN: string;
+  fechaEntrega: string;
+  // uninstallation + installation
+  folio: string;
+  fecha: string;
+  contadorColor: string;
+  contadorEscaner: string;
+  comentarios: string;
+}

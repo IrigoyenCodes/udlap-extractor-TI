@@ -1,12 +1,5 @@
 import React, { useState, useCallback, useMemo } from 'react';
-import { fileToBase64 } from './utils/fileUtils';
-import { 
-    classifyDocument, 
-    extractWorkOrderDataFromPdf, 
-    extractSupplyDataFromPdf,
-    extractUninstallationDataFromPdf,
-    extractInstallationDataFromPdf
-} from './services/geminiService';
+import { useDocumentProcessor } from './hooks/useDocumentProcessor';
 import { exportToExcel } from './utils/excelUtils';
 import type { AnyProcessedDocument, WorkOrderDocument, SupplyRequestDocument, UninstallationDocument, InstallationDocument } from './types';
 import Loader from './components/Loader';
@@ -21,53 +14,28 @@ type DocumentType = 'workOrder' | 'supplyRequest' | 'uninstallation' | 'installa
 declare const JSZip: any;
 declare const saveAs: any;
 
-const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-
-const parseSortableDate = (dateString: string): number => {
-    if (!dateString) return Infinity;
-
-    // Try parsing MM/DD/YY
-    if (/^\d{2}\/\d{2}\/\d{2}$/.test(dateString)) {
-        const parts = dateString.split('/');
-        if (parts.length === 3) {
-            // MM/DD/YY -> YYYY-MM-DD
-            const isoDateString = `20${parts[2]}-${parts[0]}-${parts[1]}`;
-            const date = new Date(isoDateString);
-            if (!isNaN(date.getTime())) return date.getTime();
-        }
-    }
-
-    // Try parsing DD-MM-YY
-    if (/^\d{2}-\d{2}-\d{2}$/.test(dateString)) {
-        const parts = dateString.split('-');
-        if (parts.length === 3) {
-            // DD-MM-YY -> YYYY-MM-DD
-            const isoDateString = `20${parts[2]}-${parts[1]}-${parts[0]}`;
-            const date = new Date(isoDateString);
-            if (!isNaN(date.getTime())) return date.getTime();
-        }
-    }
-
-    return Infinity; // Return Infinity if no valid format is found
-};
-
 
 const App: React.FC = () => {
     const [files, setFiles] = useState<File[]>([]);
-    const [processedData, setProcessedData] = useState<AnyProcessedDocument[]>([]);
-    const [isLoading, setIsLoading] = useState<boolean>(false);
-    const [loadingStatus, setLoadingStatus] = useState<string>('');
     const [isZipping, setIsZipping] = useState<Record<DocumentType, boolean>>({ workOrder: false, supplyRequest: false, uninstallation: false, installation: false });
-    const [retryingIndex, setRetryingIndex] = useState<number | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [previewModalState, setPreviewModalState] = useState<{ isOpen: boolean; documentType: DocumentType | null }>({ isOpen: false, documentType: null });
-    // Keep oneDriveUrls state to preserve compatibility with PreviewModal / excel utils.
-    const [oneDriveUrls, setOneDriveUrls] = useState<{ workOrder: string; supplyRequest: string; uninstallation: string; installation: string; }>({ workOrder: '', supplyRequest: '', uninstallation: '', installation: '' });
+    const [oneDriveUrls] = useState<{ workOrder: string; supplyRequest: string; uninstallation: string; installation: string; }>({ workOrder: '', supplyRequest: '', uninstallation: '', installation: '' });
     const [isHelpModalOpen, setIsHelpModalOpen] = useState<boolean>(false);
     const [isDashboardOpen, setIsDashboardOpen] = useState<boolean>(true);
     const [isDragging, setIsDragging] = useState<boolean>(false);
-    const [processingProgress, setProcessingProgress] = useState<{ current: number; total: number; startTime: number | null }>({ current: 0, total: 0, startTime: null });
     const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
+
+    const {
+        processedData,
+        setProcessedData,
+        isLoading,
+        loadingStatus,
+        retryingIndex,
+        processingProgress,
+        handleProcessFiles: processFiles,
+        handleRetryFile,
+    } = useDocumentProcessor();
 
     const showToast = (message: string, type: 'success' | 'error' | 'info' = 'info') => {
         setToast({ message, type });
@@ -87,9 +55,10 @@ const App: React.FC = () => {
     const handleDrop = (e: React.DragEvent) => {
         e.preventDefault();
         setIsDragging(false);
-        const droppedFiles = Array.from(e.dataTransfer.files).filter((file: File) => file.type === 'application/pdf');
+        const ACCEPTED_TYPES = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+        const droppedFiles = Array.from(e.dataTransfer.files).filter((file: File) => ACCEPTED_TYPES.includes(file.type));
         if (droppedFiles.length !== e.dataTransfer.files.length) {
-            showToast("Solo se aceptan archivos PDF. Algunos archivos fueron ignorados.", 'error');
+            showToast("Solo se aceptan archivos PDF e imágenes (JPG, PNG). Algunos archivos fueron ignorados.", 'error');
         } else {
             showToast(`${droppedFiles.length} archivo${droppedFiles.length === 1 ? '' : 's'} cargado${droppedFiles.length === 1 ? '' : 's'} exitosamente`, 'success');
         }
@@ -99,9 +68,10 @@ const App: React.FC = () => {
 
     const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
         if (event.target.files) {
-            const selectedFiles = Array.from(event.target.files).filter((file: File) => file.type === 'application/pdf');
+            const ACCEPTED_TYPES = ['application/pdf', 'image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
+            const selectedFiles = Array.from(event.target.files).filter((file: File) => ACCEPTED_TYPES.includes(file.type));
             if (selectedFiles.length !== event.target.files.length) {
-                showToast("Solo se aceptan archivos PDF. Algunos archivos fueron ignorados.", 'error');
+                showToast("Solo se aceptan archivos PDF e imágenes (JPG, PNG). Algunos archivos fueron ignorados.", 'error');
             } else {
                 showToast(`${selectedFiles.length} archivo${selectedFiles.length === 1 ? '' : 's'} cargado${selectedFiles.length === 1 ? '' : 's'} exitosamente`, 'success');
                 setError(null);
@@ -110,7 +80,7 @@ const App: React.FC = () => {
             setProcessedData([]);
         }
     };
-    
+
     const handleDataUpdate = useCallback((index: number, field: string, value: string) => {
         setProcessedData(prevData => {
             const newData = [...prevData];
@@ -127,229 +97,17 @@ const App: React.FC = () => {
 
     const handleProcessFiles = useCallback(async () => {
         if (files.length === 0) {
-            showToast("Por favor, selecciona archivos PDF para procesar.", 'error');
+            showToast('Por favor, selecciona archivos PDF para procesar.', 'error');
             return;
         }
-    
-        setIsLoading(true);
         setError(null);
-        setProcessedData([]);
-        setProcessingProgress({ current: 0, total: files.length, startTime: Date.now() });
-        
-        const allData: AnyProcessedDocument[] = [];
-    
-        for (let i = 0; i < files.length; i++) {
-            const file = files[i];
-            setProcessingProgress(prev => ({ ...prev, current: i + 1 }));
-            setLoadingStatus(`Procesando ${i + 1}/${files.length}: ${file.name}`);
-            
-            try {
-                const base64String = await fileToBase64(file);
-                const type = await classifyDocument(base64String);
-    
-                if (type === 'unknown') {
-                    throw new Error("No se pudo reconocer el tipo de documento.");
-                }
-                
-                setLoadingStatus(`Extrayendo datos de: ${file.name}`);
-                
-                switch(type) {
-                    case 'workOrder': {
-                        const extractedData = await extractWorkOrderDataFromPdf(base64String);
-                        allData.push({
-                            type: 'workOrder',
-                            orden: extractedData.orden,
-                            archivo: extractedData.orden ? `${extractedData.orden}.pdf` : file.name,
-                            serie: extractedData.serie,
-                            fechaRegistro: extractedData.fechaRegistro,
-                            categoria: extractedData.categoria,
-                            descripcion: extractedData.descripcion,
-                            fechaCierre: extractedData.fechaCierre,
-                            originalFileName: file.name,
-                        });
-                        break;
-                    }
-                    case 'supplyRequest': {
-                        const extractedData = await extractSupplyDataFromPdf(base64String);
-                        allData.push({
-                            type: 'supplyRequest',
-                            orden: extractedData.orden,
-                            archivo: extractedData.orden ? `${extractedData.orden}.pdf` : file.name,
-                            serie: extractedData.serie,
-                            fechaRegistro: extractedData.fechaRegistro,
-                            contador: extractedData.contadorBN,
-                            fechaEntrega: extractedData.fechaEntrega,
-                            originalFileName: file.name,
-                        });
-                        break;
-                    }
-                    case 'uninstallation': {
-                        const extractedData = await extractUninstallationDataFromPdf(base64String);
-                        const archivoNombre = extractedData.folio ? `${extractedData.folio}.pdf` : file.name;
-                        allData.push({
-                            type: 'uninstallation',
-                            orden: extractedData.folio,
-                            archivo: archivoNombre,
-                            serie: extractedData.serie,
-                            fecha: extractedData.fecha,
-                            contadorBN: extractedData.contadorBN,
-                            contadorColor: extractedData.contadorColor,
-                            contadorEscaner: extractedData.contadorEscaner,
-                            link: archivoNombre,
-                            comentarios: extractedData.comentarios,
-                            originalFileName: file.name,
-                        });
-                        break;
-                    }
-                    case 'installation': {
-                        const extractedData = await extractInstallationDataFromPdf(base64String);
-                        const archivoNombre = extractedData.folio ? `${extractedData.folio}.pdf` : file.name;
-                        allData.push({
-                            type: 'installation',
-                            orden: extractedData.folio,
-                            archivo: archivoNombre,
-                            serie: extractedData.serie,
-                            fecha: extractedData.fecha,
-                            contadorBN: extractedData.contadorBN,
-                            link: archivoNombre,
-                            comentarios: extractedData.comentarios,
-                            originalFileName: file.name,
-                        });
-                        break;
-                    }
-                }
-            } catch (err) {
-                 console.error(`Fallo al procesar ${file.name}:`, err);
-                const errorMessage = (err as Error).message || 'Ocurrió un error desconocido.';
-                allData.push({ type: 'workOrder', orden: 'Fallo de Procesamiento', archivo: file.name, serie: 'Error', fechaRegistro: '', categoria: 'Error', descripcion: 'Error', fechaCierre: '', originalFileName: file.name, error: errorMessage });
-            }
-            
-            setProcessedData([...allData]); // Update UI after each file
-            await delay(200); // Add a small delay between files to avoid rate limiting
-        }
-    
-        const sortedData = [...allData].sort((a, b) => {
-            const dateA = parseSortableDate('fechaRegistro' in a ? a.fechaRegistro : ('fecha' in a ? a.fecha : ''));
-            const dateB = parseSortableDate('fechaRegistro' in b ? b.fechaRegistro : ('fecha' in b ? b.fecha : ''));
-            return dateA - dateB;
-        });
-        
-        setProcessedData(sortedData);
-        setLoadingStatus('');
-        setIsLoading(false);
-        setProcessingProgress({ current: 0, total: 0, startTime: null });
-        
-        const successCount = allData.filter(d => d.orden !== 'Fallo de Procesamiento').length;
-        const failCount = allData.length - successCount;
-        showToast(`Procesamiento completado: ${successCount} exitoso${successCount === 1 ? '' : 's'}${failCount > 0 ? `, ${failCount} fallido${failCount === 1 ? '' : 's'}` : ''}`, failCount > 0 ? 'info' : 'success');
-    }, [files]);
-
-    const handleRetryFile = useCallback(async (index: number) => {
-        setRetryingIndex(index);
-        const docToRetry = processedData[index];
-        const originalFile = files.find(f => f.name === docToRetry.originalFileName);
-
-        if (!originalFile) {
-            console.error("No se encontró el archivo original para reintentar.");
-            setRetryingIndex(null);
-            return;
-        }
-
-        try {
-            const base64String = await fileToBase64(originalFile);
-            const classifiedType = await classifyDocument(base64String);
-
-            if (classifiedType === 'unknown') {
-                 throw new Error("No se pudo reconocer el tipo de documento al reintentar.");
-            }
-
-            let newData: AnyProcessedDocument;
-
-            switch (classifiedType) {
-                case 'workOrder': {
-                    const extractedData = await extractWorkOrderDataFromPdf(base64String);
-                     newData = {
-                        type: 'workOrder',
-                        orden: extractedData.orden,
-                        archivo: extractedData.orden ? `${extractedData.orden}.pdf` : originalFile.name,
-                        serie: extractedData.serie,
-                        fechaRegistro: extractedData.fechaRegistro,
-                        categoria: extractedData.categoria,
-                        descripcion: extractedData.descripcion,
-                        fechaCierre: extractedData.fechaCierre,
-                        originalFileName: originalFile.name,
-                    };
-                    break;
-                }
-                case 'supplyRequest': {
-                     const extractedData = await extractSupplyDataFromPdf(base64String);
-                     newData = {
-                        type: 'supplyRequest',
-                        orden: extractedData.orden,
-                        archivo: extractedData.orden ? `${extractedData.orden}.pdf` : originalFile.name,
-                        serie: extractedData.serie,
-                        fechaRegistro: extractedData.fechaRegistro,
-                        contador: extractedData.contadorBN,
-                        fechaEntrega: extractedData.fechaEntrega,
-                        originalFileName: originalFile.name,
-                    };
-                    break;
-                }
-                case 'uninstallation': {
-                    const extractedData = await extractUninstallationDataFromPdf(base64String);
-                    const archivoNombre = extractedData.folio ? `${extractedData.folio}.pdf` : originalFile.name;
-                    newData = {
-                        type: 'uninstallation',
-                        orden: extractedData.folio,
-                        archivo: archivoNombre,
-                        serie: extractedData.serie,
-                        fecha: extractedData.fecha,
-                        contadorBN: extractedData.contadorBN,
-                        contadorColor: extractedData.contadorColor,
-                        contadorEscaner: extractedData.contadorEscaner,
-                        link: archivoNombre,
-                        comentarios: extractedData.comentarios,
-                        originalFileName: originalFile.name,
-                    };
-                    break;
-                }
-                case 'installation': {
-                    const extractedData = await extractInstallationDataFromPdf(base64String);
-                    const archivoNombre = extractedData.folio ? `${extractedData.folio}.pdf` : originalFile.name;
-                    newData = {
-                        type: 'installation',
-                        orden: extractedData.folio,
-                        archivo: archivoNombre,
-                        serie: extractedData.serie,
-                        fecha: extractedData.fecha,
-                        contadorBN: extractedData.contadorBN,
-                        link: archivoNombre,
-                        comentarios: extractedData.comentarios,
-                        originalFileName: originalFile.name,
-                    };
-                    break;
-                }
-            }
-            
-            setProcessedData(prevData => {
-                const updatedData = [...prevData];
-                updatedData[index] = newData;
-                return updatedData;
-            });
-
-        } catch (err) {
-             const errorMessage = (err as Error).message || 'El intento de re-procesar falló.';
-             setProcessedData(prevData => {
-                const updatedData = [...prevData];
-                const failedDoc = { ...updatedData[index] };
-                failedDoc.error = errorMessage;
-                updatedData[index] = failedDoc;
-                return updatedData;
-            });
-        } finally {
-            setRetryingIndex(null);
-        }
-    }, [processedData, files]);
+        const { successCount, failCount } = await processFiles(files);
+        showToast(
+            `Procesamiento completado: ${successCount} exitoso${successCount === 1 ? '' : 's'}${failCount > 0 ? `, ${failCount} fallido${failCount === 1 ? '' : 's'}` : ''
+            }`,
+            failCount > 0 ? 'info' : 'success'
+        );
+    }, [files, processFiles]);
 
     const handleExportAll = () => {
         const dataToExport = {
@@ -358,17 +116,17 @@ const App: React.FC = () => {
             uninstallations: processedData.filter(d => d.type === 'uninstallation' && d.orden !== 'Fallo de Procesamiento') as UninstallationDocument[],
             installations: processedData.filter(d => d.type === 'installation' && d.orden !== 'Fallo de Procesamiento') as InstallationDocument[],
         }
-        
+
         if (Object.values(dataToExport).some(arr => arr.length > 0)) {
             // include oneDriveUrls to preserve expected payload shape for excel utils
             exportToExcel({ ...dataToExport, oneDriveUrls });
         }
     };
-    
+
     const handleDownloadZip = async (docType: DocumentType) => {
         const dataToZip = processedData.filter(d => d.type === docType && d.orden !== 'Fallo de Procesamiento');
         if (dataToZip.length === 0) return;
-        
+
         setIsZipping(prev => ({ ...prev, [docType]: true }));
         try {
             const zip = new JSZip();
@@ -380,13 +138,13 @@ const App: React.FC = () => {
                     }
                 }
             }
-            
+
             let zipName = 'Documentos_Renombrados.zip';
             if (docType === 'workOrder') zipName = 'Ordenes_de_Trabajo_Renombradas.zip';
             if (docType === 'supplyRequest') zipName = 'Pedidos_de_Suministro_Renombrados.zip';
             if (docType === 'uninstallation') zipName = 'Desinstalaciones_Renombradas.zip';
             if (docType === 'installation') zipName = 'Instalaciones_Renombradas.zip';
-            
+
             const content = await zip.generateAsync({ type: 'blob' });
             saveAs(content, zipName);
         } catch (err) {
@@ -416,7 +174,7 @@ const App: React.FC = () => {
                 </tr>
             ),
             supplyRequest: (
-                 <tr>
+                <tr>
                     <th scope="col" className="px-2 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Vista Previa</th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">ORDEN</th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">ARCHIVOS</th>
@@ -429,20 +187,20 @@ const App: React.FC = () => {
             ),
             uninstallation: (
                 <tr>
-                   <th scope="col" className="px-2 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Vista Previa</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">FOLIO</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">ARCHIVOS</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">SERIE</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">FECHA</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">CONTADOR B/N</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">CONTADOR COLOR</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">CONTADOR ESCANER</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">LINK</th>
-                   <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">COMENTARIOS</th>
-                   {hasFailures && <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Acciones</th>}
-               </tr>
-           ),
-           installation: (
+                    <th scope="col" className="px-2 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Vista Previa</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">FOLIO</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">ARCHIVOS</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">SERIE</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">FECHA</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">CONTADOR B/N</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">CONTADOR COLOR</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">CONTADOR ESCANER</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">LINK</th>
+                    <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">COMENTARIOS</th>
+                    {hasFailures && <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Acciones</th>}
+                </tr>
+            ),
+            installation: (
                 <tr>
                     <th scope="col" className="px-2 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Vista Previa</th>
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">FOLIO</th>
@@ -454,7 +212,7 @@ const App: React.FC = () => {
                     <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">COMENTARIOS</th>
                     {hasFailures && <th scope="col" className="px-6 py-3 text-left text-xs font-medium text-udlap-green uppercase tracking-wider">Acciones</th>}
                 </tr>
-           )
+            )
         };
 
         const renderRow = (rowData: AnyProcessedDocument, globalIndex: number) => {
@@ -481,7 +239,7 @@ const App: React.FC = () => {
                 <>
                     <td className="px-2 py-2 whitespace-nowrap">
                         {originalFile && (
-                             <a href={URL.createObjectURL(originalFile)} target="_blank" rel="noopener noreferrer" title={`Previsualizar ${originalFile.name}`}>
+                            <a href={URL.createObjectURL(originalFile)} target="_blank" rel="noopener noreferrer" title={`Previsualizar ${originalFile.name}`}>
                                 <PdfThumbnail file={originalFile} />
                             </a>
                         )}
@@ -505,12 +263,12 @@ const App: React.FC = () => {
                     <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.serie}</td>
                 </>
             );
-            
+
             const actionsCell = (
                 <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">
                     {isFailed && (
-                        <button 
-                            onClick={() => handleRetryFile(globalIndex)} 
+                        <button
+                            onClick={() => handleRetryFile(globalIndex, files)}
                             disabled={isRetrying}
                             className="p-1.5 bg-udlap-orange text-white rounded-md hover:bg-orange-600 disabled:bg-orange-300 disabled:cursor-wait transition-colors"
                             title="Reintentar procesamiento"
@@ -535,7 +293,7 @@ const App: React.FC = () => {
             }
             if (rowData.type === 'supplyRequest') {
                 return (
-                     <tr key={globalIndex} className={rowClasses}>
+                    <tr key={globalIndex} className={rowClasses}>
                         {commonCells}
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.fechaRegistro}</td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.contador}</td>
@@ -546,7 +304,7 @@ const App: React.FC = () => {
             }
             if (rowData.type === 'uninstallation') {
                 return (
-                     <tr key={globalIndex} className={rowClasses}>
+                    <tr key={globalIndex} className={rowClasses}>
                         {commonCells}
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.fecha}</td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.contadorBN}</td>
@@ -560,7 +318,7 @@ const App: React.FC = () => {
             }
             if (rowData.type === 'installation') {
                 return (
-                     <tr key={globalIndex} className={rowClasses}>
+                    <tr key={globalIndex} className={rowClasses}>
                         {commonCells}
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.fecha}</td>
                         <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{rowData.contadorBN}</td>
@@ -600,7 +358,7 @@ const App: React.FC = () => {
                 <header className="text-center mb-10 relative">
                     <h1 className="text-4xl font-bold text-udlap-green">Extractor de Datos de Documentos</h1>
                     <p className="mt-2 text-lg text-gray-600">Sube tus archivos PDF y deja que la IA clasifique y extraiga la información clave automáticamente.</p>
-                     <button
+                    <button
                         onClick={() => setIsHelpModalOpen(true)}
                         className="absolute top-0 right-0 flex items-center px-4 py-2 text-sm font-medium text-udlap-green bg-white border border-udlap-green rounded-md hover:bg-green-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-udlap-green"
                     >
@@ -611,14 +369,13 @@ const App: React.FC = () => {
 
                 <main className="bg-white rounded-xl shadow-lg p-8 space-y-8">
                     <section id="upload-section">
-                         <h2 className="text-lg font-semibold text-udlap-green text-center mb-4">1. Sube tus Archivos</h2>
-                        <label 
-                            htmlFor="file-upload" 
-                            className={`flex flex-col items-center justify-center w-full h-64 border-2 border-dashed rounded-lg cursor-pointer transition-all duration-200 ${
-                                isDragging 
-                                    ? 'border-udlap-orange bg-orange-50 scale-105 shadow-lg' 
-                                    : 'border-udlap-green bg-green-50 hover:bg-green-100'
-                            }`}
+                        <h2 className="text-lg font-semibold text-udlap-green text-center mb-4">1. Sube tus Archivos</h2>
+                        <label
+                            htmlFor="file-upload"
+                            className={`flex flex-col items-center justify-center w-full h-64 border-2 border-dashed rounded-lg cursor-pointer transition-all duration-200 ${isDragging
+                                ? 'border-udlap-orange bg-orange-50 scale-105 shadow-lg'
+                                : 'border-udlap-green bg-green-50 hover:bg-green-100'
+                                }`}
                             onDragOver={handleDragOver}
                             onDragLeave={handleDragLeave}
                             onDrop={handleDrop}
@@ -633,11 +390,11 @@ const App: React.FC = () => {
                                     </span>
                                     {!isDragging && ' o arrastra y suelta'}
                                 </p>
-                                <p className="text-xs text-gray-500">Solo archivos PDF</p>
+                                <p className="text-xs text-gray-500">PDF e imágenes (JPG, PNG, WEBP)</p>
                             </div>
-                            <input id="file-upload" type="file" className="hidden" multiple accept=".pdf" onChange={handleFileChange} />
+                            <input id="file-upload" type="file" className="hidden" multiple accept=".pdf,.jpg,.jpeg,.png,.webp" onChange={handleFileChange} />
                         </label>
-                        
+
                         {files.length > 0 && (
                             <div className="mt-6">
                                 <h3 className="font-semibold text-udlap-green">Archivos seleccionados: {files.length}</h3>
@@ -652,12 +409,12 @@ const App: React.FC = () => {
                             </div>
                         )}
                     </section>
-                    
+
                     {error && <div className="text-red-600 bg-red-100 p-3 rounded-md my-4">{error}</div>}
 
                     <section id="controls" className="flex flex-col items-center">
-                         <h2 className="text-lg font-semibold text-udlap-green text-center mb-4">3. Procesa los Archivos</h2>
-                         <div className="w-full space-y-4 flex flex-col items-center">
+                        <h2 className="text-lg font-semibold text-udlap-green text-center mb-4">3. Procesa los Archivos</h2>
+                        <div className="w-full space-y-4 flex flex-col items-center">
                             <button
                                 onClick={handleProcessFiles}
                                 disabled={isLoading || files.length === 0}
@@ -670,7 +427,7 @@ const App: React.FC = () => {
                                     </>
                                 ) : `Procesar ${files.length} Documento${files.length === 1 ? '' : 's'}`}
                             </button>
-                            
+
                             {isLoading && processingProgress.total > 0 && (
                                 <div className="w-full max-w-2xl mx-auto space-y-2 animate-fade-in">
                                     <div className="flex justify-between text-sm text-gray-600">
@@ -678,7 +435,7 @@ const App: React.FC = () => {
                                         <span>{Math.round((processingProgress.current / processingProgress.total) * 100)}%</span>
                                     </div>
                                     <div className="w-full bg-gray-200 rounded-full h-3 overflow-hidden">
-                                        <div 
+                                        <div
                                             className="bg-udlap-green h-3 rounded-full transition-all duration-500 ease-out"
                                             style={{ width: `${(processingProgress.current / processingProgress.total) * 100}%` }}
                                         ></div>
@@ -699,8 +456,8 @@ const App: React.FC = () => {
                             )}
                         </div>
                     </section>
-                    
-                    {processedData.length > 0 && <hr/>}
+
+                    {processedData.length > 0 && <hr />}
 
                     {processedData.length > 0 && (
                         <section id="export-section" className="text-center py-6 my-4">
@@ -718,14 +475,14 @@ const App: React.FC = () => {
                             </button>
                         </section>
                     )}
-                    
+
                     {processedData.length > 0 && (
                         <section id="dashboard-section" className="bg-gray-100 rounded-lg p-4 sm:p-6 my-6 transition-all duration-300">
                             <div className="flex justify-between items-center cursor-pointer" onClick={() => setIsDashboardOpen(!isDashboardOpen)} role="button" aria-expanded={isDashboardOpen}>
                                 <h2 className="text-2xl font-semibold text-udlap-green">Resumen del Procesamiento</h2>
                                 <ChevronDownIcon className={`h-6 w-6 text-udlap-green transform transition-transform ${isDashboardOpen ? '' : '-rotate-90'}`} />
                             </div>
-                             {isDashboardOpen && <Dashboard data={processedData} />}
+                            {isDashboardOpen && <Dashboard data={processedData} />}
                         </section>
                     )}
 
@@ -737,7 +494,7 @@ const App: React.FC = () => {
                                     {workOrders.length > 0 && (
                                         <div className="flex flex-wrap gap-2">
                                             <button
-                                                onClick={() => setPreviewModalState({isOpen: true, documentType: 'workOrder'})}
+                                                onClick={() => setPreviewModalState({ isOpen: true, documentType: 'workOrder' })}
                                                 className="flex items-center px-4 py-2 text-sm font-medium text-white bg-udlap-orange rounded-md hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-udlap-orange"
                                             >
                                                 <EyeIcon />
@@ -771,7 +528,7 @@ const App: React.FC = () => {
                                     {supplyRequests.length > 0 && (
                                         <div className="flex flex-wrap gap-2">
                                             <button
-                                                onClick={() => setPreviewModalState({isOpen: true, documentType: 'supplyRequest'})}
+                                                onClick={() => setPreviewModalState({ isOpen: true, documentType: 'supplyRequest' })}
                                                 className="flex items-center px-4 py-2 text-sm font-medium text-white bg-udlap-orange rounded-md hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-udlap-orange"
                                             >
                                                 <EyeIcon />
@@ -805,7 +562,7 @@ const App: React.FC = () => {
                                     {uninstallations.length > 0 && (
                                         <div className="flex flex-wrap gap-2">
                                             <button
-                                                onClick={() => setPreviewModalState({isOpen: true, documentType: 'uninstallation'})}
+                                                onClick={() => setPreviewModalState({ isOpen: true, documentType: 'uninstallation' })}
                                                 className="flex items-center px-4 py-2 text-sm font-medium text-white bg-udlap-orange rounded-md hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-udlap-orange"
                                             >
                                                 <EyeIcon />
@@ -833,13 +590,13 @@ const App: React.FC = () => {
                                 )}
                             </section>
 
-                             <section id="installation-results">
+                            <section id="installation-results">
                                 <div className="flex flex-wrap gap-4 justify-between items-center mb-4">
                                     <h2 className="text-2xl font-semibold text-udlap-green">Solicitudes de Instalación ({installations.length})</h2>
                                     {installations.length > 0 && (
                                         <div className="flex flex-wrap gap-2">
                                             <button
-                                                onClick={() => setPreviewModalState({isOpen: true, documentType: 'installation'})}
+                                                onClick={() => setPreviewModalState({ isOpen: true, documentType: 'installation' })}
                                                 className="flex items-center px-4 py-2 text-sm font-medium text-white bg-udlap-orange rounded-md hover:bg-orange-600 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-udlap-orange"
                                             >
                                                 <EyeIcon />
@@ -881,10 +638,10 @@ const App: React.FC = () => {
 
                 <HelpModal isOpen={isHelpModalOpen} onClose={() => setIsHelpModalOpen(false)} />
 
-                <PreviewModal 
-                    isOpen={previewModalState.isOpen} 
-                    onClose={() => setPreviewModalState({ isOpen: false, documentType: null })} 
-                    data={dataForModal} 
+                <PreviewModal
+                    isOpen={previewModalState.isOpen}
+                    onClose={() => setPreviewModalState({ isOpen: false, documentType: null })}
+                    data={dataForModal}
                     documentType={previewModalState.documentType!}
                     oneDriveUrls={oneDriveUrls}
                     onUpdateData={handleDataUpdate}
@@ -893,11 +650,10 @@ const App: React.FC = () => {
                 {/* Toast Notification */}
                 {toast && (
                     <div className="fixed bottom-4 right-4 z-50 animate-slide-up">
-                        <div className={`px-6 py-4 rounded-lg shadow-lg flex items-center space-x-3 max-w-md ${
-                            toast.type === 'success' ? 'bg-green-600 text-white' :
+                        <div className={`px-6 py-4 rounded-lg shadow-lg flex items-center space-x-3 max-w-md ${toast.type === 'success' ? 'bg-green-600 text-white' :
                             toast.type === 'error' ? 'bg-red-600 text-white' :
-                            'bg-blue-600 text-white'
-                        }`}>
+                                'bg-blue-600 text-white'
+                            }`}>
                             <div className="flex-shrink-0">
                                 {toast.type === 'success' && (
                                     <svg className="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -916,7 +672,7 @@ const App: React.FC = () => {
                                 )}
                             </div>
                             <p className="font-medium">{toast.message}</p>
-                            <button 
+                            <button
                                 onClick={() => setToast(null)}
                                 className="ml-4 flex-shrink-0 hover:opacity-75 transition-opacity"
                             >

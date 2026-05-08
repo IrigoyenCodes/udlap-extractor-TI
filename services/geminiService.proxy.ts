@@ -1,15 +1,14 @@
-// Updated client-side service that calls your backend instead of Gemini directly
+// Client-side service that routes all AI calls through the /api/gemini serverless function.
+// This keeps the Gemini API key hidden on the server side.
 import type { ExtractedSupplyData, ExtractedWorkOrderData, ExtractedUninstallationData, ExtractedInstallationData } from '../types';
 
-// Change this to your deployed function URL
-const API_ENDPOINT = '/api/gemini'; // For Vercel/Netlify
-// const API_ENDPOINT = 'https://your-function-url.vercel.app/api/gemini';
+const API_ENDPOINT = '/api/gemini';
 
-const callBackend = async (action: string, base64Pdf: string, prompt: string, schema?: any) => {
+const callBackend = async (action: string, base64Pdf: string, mimeType: string, prompt: string, schema?: any) => {
     const response = await fetch(API_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ action, base64Pdf, prompt, schema })
+        body: JSON.stringify({ action, base64Pdf, mimeType, prompt, schema })
     });
 
     if (!response.ok) {
@@ -32,15 +31,26 @@ Analyze the provided document and classify it. The document is one of four types
 Respond with ONLY one of the following strings: "workOrder", "supplyRequest", "uninstallation", "installation", or "unknown".
 `;
 
-export const classifyDocument = async (base64Pdf: string): Promise<'workOrder' | 'supplyRequest' | 'uninstallation' | 'installation' | 'unknown'> => {
+export const classifyDocument = async (base64Pdf: string, mimeType: string = 'application/pdf'): Promise<'workOrder' | 'supplyRequest' | 'uninstallation' | 'installation' | 'unknown'> => {
     try {
-        const result = await callBackend('classify', base64Pdf, classificationPrompt);
-        const classification = result.text.trim();
+        const result = await callBackend('classify', base64Pdf, mimeType, classificationPrompt);
+        const rawText: string = result.text ?? '';
+        const classification = rawText.trim().toLowerCase();
+        console.log('[Proxy] Raw classification response:', JSON.stringify(rawText));
 
-        if (classification === 'workOrder' || classification === 'supplyRequest' ||
-            classification === 'uninstallation' || classification === 'installation') {
-            return classification;
-        }
+        // Robust substring matching — tolerant of extra punctuation/whitespace from Gemini
+        if (classification.includes('workorder') || classification.includes('work order') || classification.includes('orden de trabajo')) return 'workOrder';
+        if (classification.includes('supplyrequest') || classification.includes('supply request') || classification.includes('suministro') || classification.includes('pedido')) return 'supplyRequest';
+        if (classification.includes('uninstallation') || classification.includes('desinstalaci')) return 'uninstallation';
+        if (classification.includes('installation') || classification.includes('instalaci')) return 'installation';
+
+        // Exact match fallback
+        if (rawText.trim() === 'workOrder') return 'workOrder';
+        if (rawText.trim() === 'supplyRequest') return 'supplyRequest';
+        if (rawText.trim() === 'uninstallation') return 'uninstallation';
+        if (rawText.trim() === 'installation') return 'installation';
+
+        console.warn('[Proxy] Could not classify document. Raw response was:', JSON.stringify(rawText));
         return 'unknown';
     } catch (error) {
         console.error("Error classifying document:", error);
@@ -72,8 +82,8 @@ You are an expert data extraction system for "Orden de Trabajo" or "Pedido de Su
 
 Return only the extracted data in the specified JSON format.`;
 
-export const extractSupplyDataFromPdf = async (base64Pdf: string): Promise<ExtractedSupplyData> => {
-    const result = await callBackend('extract', base64Pdf, supplyPrompt, supplyResponseSchema);
+export const extractSupplyDataFromPdf = async (base64Pdf: string, mimeType: string = 'application/pdf'): Promise<ExtractedSupplyData> => {
+    const result = await callBackend('extract', base64Pdf, mimeType, supplyPrompt, supplyResponseSchema);
     const parsedData = JSON.parse(result.text.trim());
 
     return {
@@ -111,8 +121,8 @@ You are an expert data extraction system for "Orden de Trabajo" documents. The p
 
 Return only the extracted data in the specified JSON format.`;
 
-export const extractWorkOrderDataFromPdf = async (base64Pdf: string): Promise<ExtractedWorkOrderData> => {
-    const result = await callBackend('extract', base64Pdf, workOrderPrompt, workOrderResponseSchema);
+export const extractWorkOrderDataFromPdf = async (base64Pdf: string, mimeType: string = 'application/pdf'): Promise<ExtractedWorkOrderData> => {
+    const result = await callBackend('extract', base64Pdf, mimeType, workOrderPrompt, workOrderResponseSchema);
     const parsedData = JSON.parse(result.text.trim());
 
     return {
@@ -153,8 +163,8 @@ You are an expert data extraction system for "Formato de Desinstalación de Equi
 
 Return only the extracted data in the specified JSON format.`;
 
-export const extractUninstallationDataFromPdf = async (base64Pdf: string): Promise<ExtractedUninstallationData> => {
-    const result = await callBackend('extract', base64Pdf, uninstallationPrompt, uninstallationResponseSchema);
+export const extractUninstallationDataFromPdf = async (base64Pdf: string, mimeType: string = 'application/pdf'): Promise<ExtractedUninstallationData> => {
+    const result = await callBackend('extract', base64Pdf, mimeType, uninstallationPrompt, uninstallationResponseSchema);
     const parsedData = JSON.parse(result.text.trim());
 
     return {
@@ -192,8 +202,8 @@ You are an expert data extraction system for "Solicitud de Instalación" documen
 
 Return only the extracted data in the specified JSON format.`;
 
-export const extractInstallationDataFromPdf = async (base64Pdf: string): Promise<ExtractedInstallationData> => {
-    const result = await callBackend('extract', base64Pdf, installationPrompt, installationResponseSchema);
+export const extractInstallationDataFromPdf = async (base64Pdf: string, mimeType: string = 'application/pdf'): Promise<ExtractedInstallationData> => {
+    const result = await callBackend('extract', base64Pdf, mimeType, installationPrompt, installationResponseSchema);
     const parsedData = JSON.parse(result.text.trim());
 
     return {
