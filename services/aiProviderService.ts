@@ -43,8 +43,13 @@ class AIProviderManager {
   }
 
   private async checkGeminiStatus(): Promise<ProviderStatus> {
-    const hasApiKey = !!process.env.API_KEY || !!this.config.geminiApiKey;
-    return { provider: 'gemini', available: hasApiKey, error: hasApiKey ? undefined : 'Gemini API key not configured' };
+    try {
+      const response = await fetch('/api/gemini', { signal: AbortSignal.timeout(8000) });
+      const { available } = response.ok ? await response.json() : { available: false };
+      return { provider: 'gemini', available: !!available, error: available ? undefined : 'Gemini is not configured on the server' };
+    } catch (error) {
+      return { provider: 'gemini', available: false, error: error instanceof Error ? error.message : 'Failed to reach /api/gemini' };
+    }
   }
 
   private async checkOpenRouterStatus(): Promise<ProviderStatus> {

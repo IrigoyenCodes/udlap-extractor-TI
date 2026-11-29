@@ -76,9 +76,11 @@ npm install
 cp .env.example .env.local
 # Edit .env.local and fill in your API keys
 
-# 4. Run locally
-npm run dev
+# 4. Run locally (Vercel CLI, so the /api functions run too)
+npx vercel dev
 ```
+
+`npm run dev` only starts the Vite frontend; the AI calls need the `/api` functions, so use `vercel dev` locally.
 
 ### Environment Variables
 
@@ -98,7 +100,7 @@ npm i -g vercel
 vercel
 ```
 
-Set `GEMINI_API_KEY` and `OPENROUTER_API_KEY` in your Vercel project environment variables. The `/api/gemini` serverless route keeps your keys server-side.
+Set `GEMINI_API_KEY` and `OPENROUTER_API_KEY` in your Vercel project environment variables. Every AI call goes through the `/api/gemini` and `/api/openrouter` serverless functions, so the keys never reach the browser. The functions only accept requests from the app's own origin; add other domains with an `ALLOWED_ORIGINS` variable (comma-separated).
 
 ---
 
@@ -107,7 +109,9 @@ Set `GEMINI_API_KEY` and `OPENROUTER_API_KEY` in your Vercel project environment
 ```
 udlap-extractor-TI/
 ├── api/
-│   └── gemini.js              # Vercel serverless function (keeps API key server-side)
+│   ├── _lib/guard.js          # Origin check shared by the functions
+│   ├── gemini.js              # Gemini calls (key stays server-side)
+│   └── openrouter.js          # OpenRouter calls (key stays server-side)
 ├── components/
 │   ├── Dashboard.tsx          # Real-time stats and charts
 │   ├── PreviewModal.tsx       # Editable data table

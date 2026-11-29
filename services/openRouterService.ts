@@ -1,8 +1,9 @@
 import type { UnifiedExtractedData } from '../types';
 import { convertPdfToImage, isPdfMimeType } from '../utils/pdfImageUtils';
 
-const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
-const OPENROUTER_MODEL = 'qwen/qwen3-vl-30b-a3b-thinking';
+// All OpenRouter calls go through the /api/openrouter serverless function,
+// so the API key stays on the server. The model is fixed there too.
+const API_ENDPOINT = '/api/openrouter';
 
 const unifiedPrompt = `You are an expert OCR and data extraction system for UDLAP document management. Analyze this scanned document image and do TWO things in a single JSON response:
 
@@ -44,57 +45,27 @@ Field notes:
 - descripcion: detailed narrative description of the work performed or problem found. CRITICAL: Look for a standalone paragraph located directly below the 'FALLA' section and immediately before the 'SERVICIO' section. It may also be under headings like 'Segunda descripción del servicio:' or 'Segundo Diagnóstico:'. Capture the full text block.`;
 
 const callOpenRouter = async (imageBase64: string): Promise<string> => {
-    const apiKey = process.env.OPENROUTER_API_KEY;
-    if (!apiKey) throw new Error('OPENROUTER_API_KEY is not set');
-
-    const response = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
+    const response = await fetch(API_ENDPOINT, {
         method: 'POST',
-        headers: {
-            'Authorization': `Bearer ${apiKey}`,
-            'Content-Type': 'application/json',
-            'HTTP-Referer': 'http://localhost:5173',
-            'X-Title': 'UDLAP Extractor',
-        },
-        body: JSON.stringify({
-            model: OPENROUTER_MODEL,
-            messages: [
-                {
-                    role: 'user',
-                    content: [
-                        {
-                            type: 'image_url',
-                            image_url: { url: `data:image/jpeg;base64,${imageBase64}` },
-                        },
-                        {
-                            type: 'text',
-                            text: unifiedPrompt,
-                        },
-                    ],
-                },
-            ],
-            response_format: { type: 'json_object' },
-        }),
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageBase64, prompt: unifiedPrompt }),
     });
 
     if (!response.ok) {
-        const err = await response.text();
-        throw new Error(`OpenRouter API error ${response.status}: ${err}`);
+        const error = await response.json().catch(() => ({}));
+        throw new Error(error.error || `OpenRouter request failed (${response.status})`);
     }
 
-    const data = await response.json();
-    return data.choices?.[0]?.message?.content || '';
+    const { text } = await response.json();
+    return text || '';
 };
 
 export const checkOpenRouterAvailability = async (): Promise<boolean> => {
     try {
-        const apiKey = process.env.OPENROUTER_API_KEY;
-        if (!apiKey) return false;
-
-        const response = await fetch(`${OPENROUTER_BASE_URL}/models`, {
-            headers: { 'Authorization': `Bearer ${apiKey}` },
-            signal: AbortSignal.timeout(5000),
-        });
-        return response.ok;
+        const response = await fetch(API_ENDPOINT, { signal: AbortSignal.timeout(8000) });
+        if (!response.ok) return false;
+        const { available } = await response.json();
+        return !!available;
     } catch {
         return false;
     }
